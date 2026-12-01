@@ -386,6 +386,27 @@ describe('workspace supplemental messages', () => {
     expect(desktop.interruptClaude).toHaveBeenCalledWith('conversation-1')
   })
 
+  it('queues a second send while persisting the message selected by immediate adjustment', async () => {
+    const store = setupStore()
+    store.runs['conversation-1'] = runningRun()
+    await store.sendMessage('adjusted request')
+    await store.steerQueuedMessage('conversation-1', store.activeQueuedMessages[0].id)
+    let finishSaving
+    desktop.saveMessage.mockImplementationOnce((conversationId, role, content) => new Promise((resolve) => {
+      finishSaving = () => resolve({ id: 'adjusted-message', conversationId, role, content })
+    }))
+    store.handleClaudeEvent({ conversationId: 'conversation-1', runId: 'run-current', kind: 'turn_complete', data: { success: true } })
+    await vi.waitFor(() => expect(finishSaving).toBeTypeOf('function'))
+    await store.sendMessage('follow-up during persistence')
+
+    expect(store.activeRun).toMatchObject({ launchPending: true })
+    expect(store.activeQueuedMessages.map(({ content }) => content)).toEqual(['follow-up during persistence'])
+    expect(desktop.sendClaude).not.toHaveBeenCalled()
+    finishSaving()
+    await vi.waitFor(() => expect(desktop.sendClaude).toHaveBeenCalledTimes(1))
+    expect(desktop.sendClaude.mock.calls[0][0].prompt).toContain('adjusted request')
+  })
+
   it('persists the completed answer then automatically dispatches the next supplement', async () => {
     const store = setupStore()
     store.runs['conversation-1'] = runningRun('complete', '当前回答完成')

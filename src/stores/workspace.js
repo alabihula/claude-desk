@@ -492,18 +492,6 @@ export const useWorkspaceStore = defineStore('workspace', {
       const content = queued.content || (queued.snippets.length
         ? snippetOnlyMessage(this.settings.language, queued.snippets.length)
         : '请查看附件。')
-      const userMessage = await desktop.saveMessage(queued.conversationId, 'user', content, queued.snippets)
-      if (queued.attachments.length) {
-        await desktop.linkAttachments(userMessage.id, queued.attachments.map((item) => item.id))
-        this.attachmentsByMessage[userMessage.id] = queued.attachments.map((item) => ({ ...item, messageId: userMessage.id }))
-      }
-      previousMessages.push(userMessage)
-      this.messages[queued.conversationId] = previousMessages
-      const conversation = this.conversations.find((item) => item.id === queued.conversationId)
-      if (conversation?.title === 'New Conversation') {
-        await this.renameConversation(conversation, conciseTitle(queued.content || queued.snippets[0]?.path || queued.attachments[0]?.name || 'New Conversation'))
-      }
-
       const contextModel = contextModelKey(queued.model || configuredModel(this.claudeSettings, this.settings))
       await this.startChatRun({
         conversationId: queued.conversationId,
@@ -520,10 +508,22 @@ export const useWorkspaceStore = defineStore('workspace', {
         skillPath: queued.skill?.path || null,
         model: queued.model,
         effort: queued.effort,
+      }, null, async () => {
+        const userMessage = await desktop.saveMessage(queued.conversationId, 'user', content, queued.snippets)
+        if (queued.attachments.length) {
+          await desktop.linkAttachments(userMessage.id, queued.attachments.map((item) => item.id))
+          this.attachmentsByMessage[userMessage.id] = queued.attachments.map((item) => ({ ...item, messageId: userMessage.id }))
+        }
+        previousMessages.push(userMessage)
+        this.messages[queued.conversationId] = previousMessages
+        const conversation = this.conversations.find((item) => item.id === queued.conversationId)
+        if (conversation?.title === 'New Conversation') {
+          await this.renameConversation(conversation, conciseTitle(queued.content || queued.snippets[0]?.path || queued.attachments[0]?.name || 'New Conversation'))
+        }
       })
     },
 
-    async startChatRun(request, previousRun = null) {
+    async startChatRun(request, previousRun = null, prepare = null) {
       const { conversationId, contextModel } = request
       this.runs[conversationId] = newRun(
         'chat',
@@ -537,6 +537,10 @@ export const useWorkspaceStore = defineStore('workspace', {
       run.launchPending = true
       delete this.mcpRuntimeByConversation[conversationId]
       try {
+        // Reserve this conversation before saving the user message. The next
+        // send must queue even during the asynchronous persistence after steering.
+        if (prepare) await prepare()
+        if (this.runs[conversationId] !== run || run.exitReceived) return
         const runId = await desktop.sendClaude(request)
         if (this.runs[conversationId] !== run || run.exitReceived) return
         run.launchPending = false

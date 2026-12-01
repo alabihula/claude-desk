@@ -184,10 +184,19 @@ impl RunDiagnostics {
             .unwrap_or(false);
         self.stream.result_value_type = value_type(payload.get("result")).into();
         self.stream.result_text_chars = string_chars(payload.get("result"));
-        self.stream.result_error = payload
-            .get("error")
-            .and_then(Value::as_str)
-            .map(redact_line);
+        if self.stream.result_is_error {
+            self.stream.result_error = payload
+                .get("error")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    payload
+                        .get("errors")
+                        .and_then(Value::as_array)
+                        .and_then(|errors| errors.iter().find_map(Value::as_str))
+                })
+                .or_else(|| payload.get("result").and_then(Value::as_str))
+                .map(redact_line);
+        }
         self.stream.result_subtype = payload
             .get("subtype")
             .and_then(Value::as_str)
@@ -383,6 +392,51 @@ fn prune_old_runs(directory: &Path) -> Result<(), String> {
     Ok(())
 }
 
+// Expose only bounded diagnostic errors, never the full transcript or configuration.
+fn error_detail(record: &Value) -> String {
+    let primary = ["/stream/resultError", "/stream/compactError", "/waitError"]
+        .iter()
+        .filter_map(|path| record.pointer(path).and_then(Value::as_str))
+        .find(|text| !text.trim().is_empty());
+    if let Some(text) = primary {
+        return redact_line(text);
+    }
+    record
+        .get("stderr")
+        .and_then(Value::as_array)
+        .map(|lines| {
+            lines
+                .iter()
+                .rev()
+                .filter_map(Value::as_str)
+                .filter(|line| !line.trim().is_empty())
+                .take(3)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .map(redact_line)
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+pub fn read_run_diagnostic_error(
+    app: AppHandle,
+    conversation_id: String,
+    run_id: String,
+) -> Result<String, String> {
+    let source = diagnostics_root(&app)?
+        .join(safe_id(&conversation_id)?)
+        .join(format!("{}.json", safe_id(&run_id)?));
+    let bytes =
+        fs::read(source).map_err(|_| "The diagnostic record for this run is unavailable")?;
+    let record: Value =
+        serde_json::from_slice(&bytes).map_err(|_| "The diagnostic record is invalid")?;
+    Ok(error_detail(&record))
+}
+
 #[tauri::command]
 pub fn export_run_diagnostic(
     app: AppHandle,
@@ -409,6 +463,26 @@ pub fn export_run_diagnostic(
 mod tests {
     use super::{redact_line, value_type, RunDiagnostics};
     use serde_json::json;
+
+    #[test]
+    fn error_details_prefer_structured_errors_and_bound_stderr() {
+        assert_eq!(
+            super::error_detail(
+                &json!({"stream":{"resultError":"401 Unauthorized"},"stderr":["noise"]})
+            ),
+            "401 Unauthorized"
+        );
+        assert!(super::error_detail(
+            &json!({"stderr":["No conversation found with session ID: test"]})
+        )
+        .contains("No conversation found"));
+        assert_eq!(super::error_detail(&json!({})), "");
+        assert!(
+            !super::error_detail(&json!({"stderr":["Bearer private-token"]}))
+                .contains("private-token")
+        );
+        assert!(super::safe_id("../private").is_err());
+    }
 
     #[test]
     fn summarizes_text_without_persisting_content() {

@@ -10,7 +10,7 @@ export const permissionDecisions = Object.freeze({
 })
 
 export function permissionPersistenceChoices(request) {
-  if (!request?.isMcp) return []
+  if (!request?.isMcp || request.suppressPersistence) return []
   return [
     {
       decision: permissionDecisions.allowProjectTool,
@@ -65,6 +65,7 @@ export function normalizePermissionRequest(data, conversationId, runId) {
     description: String(data?.description || ''),
     toolUseId: String(data?.toolUseId || ''),
     input,
+    suppressPersistence: data?.suppressPersistence === true,
     ...permissionToolDetails(toolName, data?.displayName),
     responding: false,
   }

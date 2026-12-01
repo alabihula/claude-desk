@@ -70,6 +70,16 @@ export function parseClaudeEvent(payload) {
   if (!payload || typeof payload !== 'object') return []
   const events = []
 
+  if (payload.type === 'system' && ['task_started', 'task_progress', 'task_notification'].includes(payload.subtype)) {
+    if (!payload.ambient && !payload.skip_transcript && typeof payload.task_id === 'string' && payload.task_id) {
+      events.push({
+        type: 'background-task', id: payload.task_id, runId: payload.run_id,
+        phase: payload.subtype, status: payload.status,
+        description: typeof payload.description === 'string' ? payload.description.slice(0, 500) : '',
+        summary: typeof payload.summary === 'string' ? payload.summary.slice(0, 500) : '',
+      })
+    }
+  }
   if (payload.type === 'system' && payload.subtype === 'init') {
     events.push({ type: 'session', sessionId: payload.session_id })
     events.push({ type: 'mcp-runtime', runtime: mcpRuntime(payload) })
@@ -156,7 +166,7 @@ export function parseClaudeEvent(payload) {
       text: typeof payload.result === 'string' ? payload.result : '',
       valueType: valueType(payload.result),
       error: Boolean(payload.is_error),
-      errorMessage: payload.error || payload.result || '',
+      errorMessage: (typeof payload.error === 'string' ? payload.error : '') || (Array.isArray(payload.errors) ? payload.errors.filter((error) => typeof error === 'string').join('\n') : '') || (typeof payload.result === 'string' ? payload.result : ''),
       permissionDenials: Array.isArray(payload.permission_denials) ? payload.permission_denials : [],
       contextWindow: contextWindow(payload.modelUsage),
       cumulativeTokens,

@@ -47,6 +47,8 @@ async function tool(name, args) {
 }
 const finish = (result, error = false) => send({ modelUsage: { 'test-model': { contextWindow: 200000 } }, type: 'result', subtype: error ? 'error_during_execution' : 'success', result, is_error: error })
 let hanging = false
+let formRequestId
+let requestSequence = 0
 const input = readline.createInterface({ input: process.stdin })
 input.on('line', async (line) => {
   const value = JSON.parse(line)
@@ -55,6 +57,14 @@ input.on('line', async (line) => {
     send({ type: 'control_response', response: { subtype: 'success', request_id: value.request_id, response: {} } })
     if (subtype === 'initialize') send({ type: 'system', subtype: 'init', mcp_servers: [] })
     if (subtype === 'interrupt' && hanging && !process.argv.includes('--ignore-interrupt')) { hanging = false; finish('Interrupted') }
+    return
+  }
+  if (value.type === 'control_response' && formRequestId && value.response?.request_id === formRequestId) {
+    formRequestId = undefined
+    const answer = value.response.response
+    const result = answer?.action === 'accept' ? `Form answer: ${answer.content?.color}` : 'Form dismissed'
+    send({ type: 'assistant', message: { content: [{ type: 'text', text: result }] } })
+    finish(result)
     return
   }
   if (value.type !== 'user') return
@@ -72,6 +82,52 @@ input.on('line', async (line) => {
     send({ type: 'system', subtype: 'compact_boundary', uuid: `compact-${compactions}`, compact_metadata: { pre_tokens: 120000, ...(compactions === 2 ? { post_tokens: contextTokens } : {}) } })
     send({ type: 'system', subtype: 'status', compact_result: 'success' })
     finish('')
+    return
+  }
+  if (prompt === 'mcp-form' || prompt === 'withdraw-mcp-form') {
+    const id = formRequestId = `form-${++requestSequence}`
+    send({
+      type: 'control_request', request_id: id, request: {
+        subtype: 'elicitation', mcp_server_name: 'fixture', message: 'Choose a color',
+        requested_schema: { type: 'object', properties: { color: { type: 'string', enum: ['Blue', 'Red'] } }, required: ['color'] },
+      },
+    })
+    if (prompt === 'withdraw-mcp-form') setTimeout(() => {
+      formRequestId = undefined
+      send({ type: 'control_cancel_request', request_id: id })
+      // Keep the run active until the client observes the withdrawal.
+      setTimeout(() => {
+        send({ type: 'assistant', message: { content: [{ type: 'text', text: 'Form withdrawn' }] } })
+        finish('Form withdrawn')
+      }, 1500)
+    }, 500)
+    return
+  }
+  if (prompt === 'diagnostic-error') {
+    send({ type: 'result', subtype: 'error_during_execution', is_error: true, errors: ['API Error: 401 Unauthorized'] })
+    return
+  }
+  if (prompt === 'late-background-shell') {
+    send({ type: 'system', subtype: 'task_started', task_id: 'shell', task_type: 'local_bash' })
+    finish('Shell started')
+    setTimeout(() => {
+      send({ type: 'system', subtype: 'task_notification', task_id: 'shell', status: 'completed', summary: 'Shell done' })
+      finish('The shell completed')
+    }, 80)
+    return
+  }
+  if (prompt === 'background-result') {
+    send({ type: 'system', subtype: 'session_state_changed', state: 'running' })
+    send({ type: 'system', subtype: 'task_started', task_id: 'workflow', task_type: 'local_workflow' })
+    finish('Initial result')
+    send({ type: 'system', subtype: 'session_state_changed', state: 'idle' })
+    setTimeout(() => {
+      send({ type: 'system', subtype: 'session_state_changed', state: 'running' })
+      send({ type: 'system', subtype: 'task_notification', task_id: 'workflow', status: 'completed' })
+      send({ type: 'assistant', message: { content: [{ type: 'text', text: 'Background finished' }] } })
+      finish('Background finished')
+      send({ type: 'system', subtype: 'session_state_changed', state: 'idle' })
+    }, 40)
     return
   }
   if (prompt === 'crash') process.exit(7)

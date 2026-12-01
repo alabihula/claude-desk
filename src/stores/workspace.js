@@ -1,3 +1,4 @@
+import { normalizeElicitation } from '../services/claude/elicitation'
 import { defineStore } from 'pinia'
 import { listen } from '@tauri-apps/api/event'
 import { desktop } from '../services/desktop'
@@ -13,7 +14,7 @@ import { fileSelectionsPrompt, projectFileOpenMode } from '../services/localFile
 import { configuredModel, removeMigratedLegacySettings } from '../services/claude/settings'
 import { applyRunTimelineEvent } from '../services/claude/timeline'
 import { applyResponseTextEvent } from '../services/claude/responseText'
-import { applyRunTaskEvent } from '../services/claude/tasks'
+import { applyBackgroundTaskEvent, applyRunTaskEvent } from '../services/claude/tasks'
 import { diagnosticMessage, isClaudeStartupError, isUnsupportedMediaError } from '../services/claude/diagnostics'
 import { canRecoverMedia, mediaFallbackRequest } from '../services/claude/mediaFallback'
 import { contextForModel, contextModelKey, contextStatus, shouldAutoCompact } from '../services/claude/context'
@@ -138,6 +139,7 @@ export const useWorkspaceStore = defineStore('workspace', {
     permissionsOpen: false,
     permissionRequests: [],
     questionRequests: [],
+    elicitationRequests: [],
     sidebarCollapsed: false,
     previewAttachment: null,
     filePreview: null,
@@ -157,6 +159,7 @@ export const useWorkspaceStore = defineStore('workspace', {
     },
     activeRun(state) { return state.runs[state.activeConversationId] || null },
     activePermissionRequest: (state) => state.permissionRequests[0] || null,
+    activeElicitationRequest: (state) => state.elicitationRequests[0] || null,
     activeQuestionRequest: (state) => state.questionRequests[0] || null,
     activeQueuedMessages(state) { return state.queuedMessages[state.activeConversationId] || [] },
     activeContext(state) {
@@ -411,6 +414,7 @@ export const useWorkspaceStore = defineStore('workspace', {
       delete this.runs[conversation.id]
       this.permissionRequests = this.permissionRequests.filter((request) => request.conversationId !== conversation.id)
       this.questionRequests = this.questionRequests.filter((request) => request.conversationId !== conversation.id)
+      this.elicitationRequests = this.elicitationRequests.filter((request) => request.conversationId !== conversation.id)
       const projectId = conversation.projectId
       const remaining = (this.conversationsByProject[projectId] || []).filter((item) => item.id !== conversation.id)
       this.conversationsByProject[projectId] = remaining
@@ -647,18 +651,55 @@ export const useWorkspaceStore = defineStore('workspace', {
       }
     },
 
+    async respondElicitation(request, action, content = null) {
+      if (request.responding) return
+      request.responding = true
+      try {
+        await desktop.respondClaudeElicitation(request.conversationId, request.runId, request.requestId, action, content)
+        this.elicitationRequests = this.elicitationRequests.filter((item) => item !== request)
+      } catch (error) {
+        request.responding = false
+        if (this.elicitationRequests.includes(request)) this.error = String(error)
+      }
+    },
+
     handleClaudeEvent(payload) {
-      if (payload.kind === 'session_notice') {
+      if (['session_notice', 'background_notice', 'background_response'].includes(payload.kind)) {
         const message = payload.data
         const messages = this.messages[payload.conversationId]
         // Unloaded conversations read the backend-persisted notice on selection.
-        if (message?.role === 'system' && message.conversationId === payload.conversationId
+        const role = payload.kind === 'background_response' ? 'assistant' : 'system'
+        if (message?.role === role && message.conversationId === payload.conversationId
           && messages && !messages.some((item) => item.id === message.id)) messages.push(message)
-        delete this.mcpRuntimeByConversation[payload.conversationId]
+        if (payload.kind === 'session_notice') delete this.mcpRuntimeByConversation[payload.conversationId]
         return
       }
       const run = this.runs[payload.conversationId]
       if (!run || run.exitReceived || run.previousRunId === payload.runId || (run.runId && run.runId !== payload.runId)) return
+      if (payload.kind === 'interaction_cancelled') {
+        const belongsToRequest = (item) => item.requestId === payload.data?.requestId
+          && item.conversationId === payload.conversationId && item.runId === payload.runId
+        this.permissionRequests = this.permissionRequests.filter((item) => !belongsToRequest(item))
+        this.questionRequests = this.questionRequests.filter((item) => !belongsToRequest(item))
+        this.elicitationRequests = this.elicitationRequests.filter((item) => !belongsToRequest(item))
+        return
+      }
+      if (payload.kind === 'interaction_unsupported') {
+        this.error = 'claude-desk:unsupported-interaction'
+        return
+      }
+      if (payload.kind === 'elicitation') {
+        if (!payload.data?.requestId) return
+        const request = normalizeElicitation(payload.data, payload.conversationId, payload.runId)
+        if (!request) {
+          this.error = 'claude-desk:unsupported-interaction'
+          desktop.respondClaudeElicitation(payload.conversationId, payload.runId, payload.data.requestId, 'decline', null)
+            .catch((error) => { this.error = String(error) })
+        } else if (!this.elicitationRequests.some((item) => item.requestId === request.requestId)) {
+          this.elicitationRequests.push(request)
+        }
+        return
+      }
       if (payload.kind === 'permission') {
         const request = normalizePermissionRequest(payload.data, payload.conversationId, payload.runId)
         if (request && !this.permissionRequests.some((item) => item.requestId === request.requestId)) {
@@ -715,7 +756,7 @@ export const useWorkspaceStore = defineStore('workspace', {
             run.error = event.message
             if (isUnsupportedMediaError(event.message)) run.diagnosticKind = 'unsupported-media'
           }
-          if (applyRunTaskEvent(run, event)) continue
+          if (applyBackgroundTaskEvent(run, event) || applyRunTaskEvent(run, event)) continue
           if (applyResponseTextEvent(run, event)) continue
           if (applyRunTimelineEvent(run, event)) continue
           if (event.type === 'compact-result') {
@@ -799,6 +840,9 @@ export const useWorkspaceStore = defineStore('workspace', {
         request.conversationId !== conversationId || request.runId !== runId
       ))
       this.questionRequests = this.questionRequests.filter((request) => (
+        request.conversationId !== conversationId || request.runId !== runId
+      ))
+      this.elicitationRequests = this.elicitationRequests.filter((request) => (
         request.conversationId !== conversationId || request.runId !== runId
       ))
       if (canRecoverMedia(finishedRun)) {

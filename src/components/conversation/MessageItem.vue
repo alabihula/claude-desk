@@ -2,15 +2,15 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { convertFileSrc } from '@tauri-apps/api/core'
 import { downloadDir, join } from '@tauri-apps/api/path'
-import { save } from '@tauri-apps/plugin-dialog'
 import { openUrl } from '@tauri-apps/plugin-opener'
-import { AlertTriangle, Check, Copy, Download, File, FileCode2, FileText, Minimize2, ZoomIn } from 'lucide-vue-next'
+import { Check, Copy, File, FileCode2, FileText, Minimize2, ZoomIn } from 'lucide-vue-next'
 import { desktop } from '../../services/desktop'
 import { extractLocalFileCandidates, extractProjectFileReferences, formatFileSize, localProjectLink } from '../../services/localFiles'
 import { codeCopyPayload, createMessageMarkdown, externalHttpUrl, writeClipboardText } from '../../services/markdown'
 import { useWorkspaceStore } from '../../stores/workspace'
 import { useI18n } from '../../services/i18n'
 import CodeSnippetCapsule from '../common/CodeSnippetCapsule.vue'
+import DiagnosticEvent from './DiagnosticEvent.vue'
 import { parseDiagnosticMessage } from '../../services/claude/diagnostics'
 import { formatMessageTime } from '../../services/messageTime'
 
@@ -25,10 +25,10 @@ const downloadTimers = new Map()
 const downloadableFiles = ref([])
 const downloadStatus = ref({})
 const messageCopied = ref(false)
-const diagnosticStatus = ref('idle')
 let fileRequestId = 0
 let messageCopyTimer
 const contextEventTranslations = {
+  'claude-desk:background-task:needs-turn': 'tasks.background.needsTurn',
   'claude-desk:media-skipped': 'message.mediaSkipped',
   'claude-desk:mcp-session:configuration-changed': 'message.mcpConfigurationChanged',
   'claude-desk:mcp-session:history-recovery': 'message.mcpHistoryRecovery',
@@ -49,6 +49,8 @@ const rendered = computed(() => {
 })
 const diagnostic = computed(() => props.message.role === 'system' ? parseDiagnosticMessage(props.message.content) : null)
 const systemContent = computed(() => {
+  const task = props.message.content?.match(/^claude-desk:background-task:(completed|failed|stopped):([\s\S]*)$/)
+  if (task) return task[2] ? `${t(`tasks.background.${task[1]}`)} · ${task[2]}` : t(`tasks.background.${task[1]}`)
   const key = contextEventTranslations[props.message.content]
   return key ? t(key) : props.message.content
 })
@@ -156,23 +158,6 @@ async function downloadLocalFile(file) {
   }
 }
 
-async function exportDiagnostic() {
-  if (!diagnostic.value || diagnosticStatus.value === 'saving') return
-  try {
-    const destination = await save({
-      title: t('diagnostic.exportTitle'),
-      defaultPath: `claude-desk-diagnostic-${diagnostic.value.runId}.json`,
-    })
-    if (!destination) return
-    diagnosticStatus.value = 'saving'
-    await desktop.exportRunDiagnostic(props.message.conversationId, diagnostic.value.runId, destination)
-    diagnosticStatus.value = 'saved'
-  } catch (error) {
-    diagnosticStatus.value = 'idle'
-    store.error = String(error)
-  }
-}
-
 onBeforeUnmount(() => {
   for (const timer of copyTimers.values()) window.clearTimeout(timer)
   for (const timer of downloadTimers.values()) window.clearTimeout(timer)
@@ -181,11 +166,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <article v-if="diagnostic" class="diagnostic-event" role="status">
-    <AlertTriangle :size="17" />
-    <div><strong>{{ t(diagnostic.kind === 'unsupported-media' ? 'diagnostic.mediaTitle' : diagnostic.kind === 'empty-response' ? 'diagnostic.emptyTitle' : 'diagnostic.errorTitle') }}</strong><span>{{ t(diagnostic.kind === 'unsupported-media' ? 'diagnostic.mediaBody' : diagnostic.kind === 'empty-response' ? 'diagnostic.emptyBody' : 'diagnostic.errorBody') }}</span></div>
-    <button :disabled="diagnosticStatus === 'saving'" @click="exportDiagnostic"><Download :size="14" />{{ t(diagnosticStatus === 'saving' ? 'diagnostic.exporting' : diagnosticStatus === 'saved' ? 'diagnostic.exported' : 'diagnostic.export') }}</button>
-  </article>
+  <DiagnosticEvent v-if="diagnostic" :diagnostic="diagnostic" :conversation-id="message.conversationId" />
   <article v-else-if="message.role === 'system'" class="context-event"><Minimize2 :size="14" /><span>{{ systemContent }}</span></article>
   <article v-else class="message" :class="`message-${message.role}`">
     <div class="message-surface">

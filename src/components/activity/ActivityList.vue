@@ -11,6 +11,7 @@ import TaskProgress from './TaskProgress.vue'
 const props = defineProps({ run: { type: Object, required: true } })
 const store = useWorkspaceStore()
 const { t } = useI18n()
+const tasks = computed(() => [...(props.run.tasks || []), ...(props.run.backgroundTasks || [])])
 const presentation = computed(() => activityPresentation(props.run))
 const recoveringMedia = computed(() => canRecoverMedia(props.run)
   || (props.run.request?.recoverMedia && ['starting', 'running', 'finishing'].includes(props.run.status)))
@@ -29,7 +30,7 @@ const recoveringMedia = computed(() => canRecoverMedia(props.run)
       <span v-else-if="run.status === 'complete'">{{ t('activity.done') }}</span>
       <span v-else>{{ t('activity.working') }}</span>
     </div>
-    <TaskProgress v-if="run.tasks?.length" :tasks="run.tasks" :run-status="run.status" />
+    <TaskProgress v-if="tasks.length" :tasks="tasks" :run-status="run.status" />
     <div v-if="presentation.current.length" class="activity-current">
       <ActivityRow v-for="entry in presentation.current" :key="entry.id" :activity="entry.activity" :stopping="run.status === 'stopping'" />
     </div>

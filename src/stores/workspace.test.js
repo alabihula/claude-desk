@@ -10,6 +10,7 @@ vi.mock('../services/desktop', () => ({
     sendClaude: vi.fn(),
     respondClaudePermission: vi.fn(),
     respondClaudeQuestion: vi.fn(),
+    respondClaudeElicitation: vi.fn(),
     interruptClaude: vi.fn(),
     stopClaude: vi.fn(),
     removeProject: vi.fn(),
@@ -79,6 +80,7 @@ describe('workspace supplemental messages', () => {
     desktop.interruptClaude.mockResolvedValue()
     desktop.respondClaudePermission.mockResolvedValue()
     desktop.respondClaudeQuestion.mockResolvedValue()
+    desktop.respondClaudeElicitation.mockResolvedValue()
     desktop.createConversation.mockResolvedValue({ id: 'conversation-new', projectId: 'project-1', title: 'New conversation' })
     desktop.listConversations.mockResolvedValue([])
     desktop.listMessages.mockResolvedValue([])
@@ -1216,6 +1218,31 @@ describe('workspace supplemental messages', () => {
       'conversation-1', 'run-current', 'question-1', { 'Which framework?': 'Vue' }, false,
     )
     expect(store.activeQuestionRequest).toBeNull()
+  })
+
+  it('answers MCP elicitation and drops withdrawn requests for the matching run', async () => {
+    const store = setupStore()
+    store.runs['conversation-1'] = runningRun()
+    const event = {
+      conversationId: 'conversation-1', runId: 'run-current', kind: 'elicitation',
+      data: { requestId: 'form', mcp_server_name: 'test', requested_schema: {
+        type: 'object', required: ['color'], properties: { color: { type: 'string', enum: ['Blue'] } },
+      } },
+    }
+    store.handleClaudeEvent(event)
+    store.handleClaudeEvent(event)
+    expect(store.elicitationRequests).toHaveLength(1)
+    const cancel = { ...event, kind: 'interaction_cancelled', data: { requestId: 'form' } }
+    store.handleClaudeEvent({ ...cancel, runId: 'run-old' })
+    expect(store.activeElicitationRequest).not.toBeNull()
+    await store.respondElicitation(store.activeElicitationRequest, 'accept', { color: 'Blue' })
+    expect(desktop.respondClaudeElicitation).toHaveBeenCalledWith(
+      'conversation-1', 'run-current', 'form', 'accept', { color: 'Blue' },
+    )
+    expect(store.activeElicitationRequest).toBeNull()
+    store.handleClaudeEvent(event)
+    store.handleClaudeEvent(cancel)
+    expect(store.activeElicitationRequest).toBeNull()
   })
 
   it('denies malformed question events instead of leaving Claude blocked', async () => {

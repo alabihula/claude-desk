@@ -1,5 +1,6 @@
 use crate::{
-    claude_session::{Event as SessionEvent, Session},
+    claude_elicitation,
+    claude_session::{Event as SessionEvent, IdleEvent, Session},
     claude_session_key::{compatible, session_key},
     context, data, diagnostics, platform, runtime, session_recovery, skills,
 };
@@ -42,6 +43,8 @@ struct RunningProcess {
 struct PendingPermission {
     input: Value,
     tool_name: String,
+    suppress_persistence: bool,
+    manual_approval: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -211,18 +214,33 @@ fn permission_request(payload: &Value) -> Option<(String, PendingPermission, Val
     let tool_name = request
         .get("tool_name")
         .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
         .unwrap_or("Tool")
         .to_string();
+    let suppress_persistence = request["suppress_always_allow_rule"] == true;
+    let manual_approval = request["default_to_no"] == true
+        || request["classifier_approvable"] == false
+        || request["decision_reason_type"] == "safetyCheck";
     let event = serde_json::json!({
+        "suppressPersistence": suppress_persistence,
         "requestId": request_id,
         "toolName": tool_name,
         "displayName": request.get("display_name").and_then(Value::as_str),
-        "description": request.get("description").and_then(Value::as_str),
+        "description": request.get("decision_reason").or_else(|| request.get("description")).and_then(Value::as_str).map(diagnostics::redact_line),
         "decisionReasonType": request.get("decision_reason_type").and_then(Value::as_str),
         "toolUseId": request.get("tool_use_id").and_then(Value::as_str),
         "input": input.clone(),
     });
-    Some((request_id, PendingPermission { input, tool_name }, event))
+    Some((
+        request_id,
+        PendingPermission {
+            input,
+            tool_name,
+            suppress_persistence,
+            manual_approval,
+        },
+        event,
+    ))
 }
 
 fn control_request_disposition(
@@ -231,7 +249,7 @@ fn control_request_disposition(
 ) -> ControlRequestDisposition {
     if request.tool_name == "AskUserQuestion" {
         ControlRequestDisposition::Question
-    } else if auto_approve_tools {
+    } else if auto_approve_tools && !request.manual_approval {
         ControlRequestDisposition::AutoApprove
     } else {
         ControlRequestDisposition::Prompt
@@ -255,6 +273,9 @@ fn permission_update(
         PermissionDecision::AllowUserTool => "userSettings",
         PermissionDecision::Deny | PermissionDecision::AllowOnce => return Ok(None),
     };
+    if permission.suppress_persistence {
+        return Err("Claude requested approval for this call only".into());
+    }
     if !permission.tool_name.starts_with("mcp__") {
         return Err("Persistent approval is currently limited to MCP tools".into());
     }
@@ -632,8 +653,31 @@ pub async fn send_claude(
         let watched = session.clone();
         let app = app.clone();
         let id = request.conversation_id.clone();
+        let mut idle_events = watched.idle_events();
         tauri::async_runtime::spawn(async move {
-            watched.closed().await;
+            loop {
+                tokio::select! {
+                    _ = watched.closed() => break,
+                    event = idle_events.recv() => match event {
+                        Ok(event) => {
+                            let current = app.try_state::<ClaudeProcesses>().is_some_and(|state| {
+                                state.running.lock().is_ok_and(|running| {
+                                    running.get(&id).is_some_and(|process| Arc::ptr_eq(&process.session, &watched))
+                                })
+                            });
+                            if current {
+                                match event {
+                                    IdleEvent::Task(task) => save_background_notice(&app, &id, &task),
+                                    IdleEvent::Response(text) => persist_conversation_event(&app, &id, "background_response", "assistant", text),
+                                    IdleEvent::InteractionNeedsTurn => persist_notice(&app, &id, "background_notice", "claude-desk:background-task:needs-turn".into()),
+                                }
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
             // Busy turns report exit through their own event receiver. Only an
             // unexpected idle exit needs this watcher; explicit releases remove
             // their entry first. This wait has no polling timer.
@@ -682,6 +726,21 @@ pub async fn send_claude(
                     let valid_json = parsed.is_ok();
                     let payload = parsed.unwrap_or_else(|_| serde_json::json!({ "text": line }));
                     run_diagnostics.observe_stdout(&line, &payload, valid_json);
+                    if payload["type"] == "control_cancel_request" {
+                        if let Some(id) = payload["request_id"].as_str() {
+                            if let Ok(mut pending) = permissions_for_task.lock() {
+                                pending.remove(id);
+                            }
+                            emit(
+                                &app_for_task,
+                                &conversation_id,
+                                &run_for_task,
+                                "interaction_cancelled",
+                                serde_json::json!({"requestId": id}),
+                            );
+                        }
+                        continue;
+                    }
                     if let Some((request_id, permission, event)) = permission_request(&payload) {
                         let disposition =
                             control_request_disposition(&permission, auto_approve_tools);
@@ -729,6 +788,63 @@ pub async fn send_claude(
                             },
                             event,
                         );
+                        continue;
+                    }
+                    if payload["type"] == "control_request"
+                        && payload["request"]["subtype"] == "elicitation"
+                    {
+                        if let Some(id) = payload["request_id"].as_str() {
+                            let request = payload["request"].clone();
+                            let mut event = request.clone();
+                            event["requestId"] = serde_json::json!(id);
+                            if request["mode"] == "url" {
+                                event["url"] = serde_json::json!(request["url"]
+                                    .as_str()
+                                    .and_then(claude_elicitation::safe_url)
+                                    .map(|url| url.to_string()));
+                            }
+                            if let Ok(mut pending) = permissions_for_task.lock() {
+                                pending.insert(
+                                    id.into(),
+                                    PendingPermission {
+                                        input: request,
+                                        tool_name: String::new(),
+                                        suppress_persistence: true,
+                                        manual_approval: true,
+                                    },
+                                );
+                            }
+                            emit(
+                                &app_for_task,
+                                &conversation_id,
+                                &run_for_task,
+                                "elicitation",
+                                event,
+                            );
+                        }
+                        continue;
+                    }
+                    if payload["type"] == "control_request" {
+                        if let Some(id) = payload["request_id"].as_str() {
+                            // Unadvertised dialog kinds have CLI defaults. Other unhandled requests
+                            // need a protocol response so the child does not wait indefinitely.
+                            if payload["request"]["subtype"] != "request_user_dialog" {
+                                let response = serde_json::json!({
+                                    "type": "control_response",
+                                    "response": {"subtype": "error", "request_id": id, "error": "Unsupported interaction in Claude Desk"}
+                                });
+                                if write_input(&input_for_task, &response).await.is_err() {
+                                    session.terminate();
+                                }
+                                emit(
+                                    &app_for_task,
+                                    &conversation_id,
+                                    &run_for_task,
+                                    "interaction_unsupported",
+                                    Value::Null,
+                                );
+                            }
+                        }
                         continue;
                     }
                     stream_usage.observe(&payload);
@@ -937,21 +1053,20 @@ pub async fn respond_claude_permission(
         (process.input.clone(), process.pending_permissions.clone())
     };
     // Taking the request before the async write makes repeated button clicks idempotent.
-    let permission = {
+    let response = {
         let mut pending = pending_permissions
             .lock()
             .map_err(|_| "Claude permission state is unavailable")?;
         let permission = pending
             .get(&request_id)
             .ok_or("This permission request is no longer pending")?;
-        if permission.tool_name == "AskUserQuestion" {
+        if permission.tool_name == "AskUserQuestion" || permission.tool_name.is_empty() {
             return Err("Claude questions require a structured answer".into());
         }
-        pending
-            .remove(&request_id)
-            .expect("pending request disappeared")
+        let response = permission_response(&request_id, permission, decision)?;
+        pending.remove(&request_id);
+        response
     };
-    let response = permission_response(&request_id, &permission, decision)?;
     write_input(&input, &response).await
 }
 
@@ -992,6 +1107,39 @@ pub async fn respond_claude_question(
             .remove(&request_id)
             .expect("pending question disappeared");
         response
+    };
+    write_input(&input, &response).await
+}
+
+#[tauri::command]
+pub async fn respond_claude_elicitation(
+    state: State<'_, ClaudeProcesses>,
+    conversation_id: String,
+    run_id: String,
+    request_id: String,
+    action: String,
+    content: Value,
+) -> Result<(), String> {
+    let (input, response) = {
+        let running = state
+            .running
+            .lock()
+            .map_err(|_| "Claude process state is unavailable")?;
+        let process = running
+            .get(&conversation_id)
+            .filter(|p| p.run_id == run_id && p.busy)
+            .ok_or("This MCP request belongs to an older run")?;
+        let mut pending = process
+            .pending_permissions
+            .lock()
+            .map_err(|_| "Claude request state is unavailable")?;
+        let request = pending
+            .get(&request_id)
+            .filter(|request| request.tool_name.is_empty())
+            .ok_or("This MCP request is no longer pending")?;
+        let response = claude_elicitation::response(&request_id, &request.input, &action, content)?;
+        pending.remove(&request_id);
+        (process.input.clone(), response)
     };
     write_input(&input, &response).await
 }
@@ -1177,20 +1325,51 @@ impl ClaudeProcesses {
     }
 }
 
+fn save_background_notice(app: &AppHandle, conversation_id: &str, task: &Value) {
+    let Some(status @ ("completed" | "failed" | "stopped")) = task["status"].as_str() else {
+        return;
+    };
+    let summary = task["summary"]
+        .as_str()
+        .map(diagnostics::redact_line)
+        .unwrap_or_default();
+    let content = format!("claude-desk:background-task:{status}:{summary}");
+    persist_notice(app, conversation_id, "background_notice", content);
+}
+
 // Persist first so a notice for an inactive conversation survives reloads.
 fn session_notice(app: &AppHandle, conversation_id: &str, reason: &str) {
+    persist_notice(
+        app,
+        conversation_id,
+        "session_notice",
+        format!("claude-desk:mcp-session:{reason}"),
+    );
+}
+
+fn persist_notice(app: &AppHandle, conversation_id: &str, event: &str, content: String) {
+    persist_conversation_event(app, conversation_id, event, "system", content);
+}
+
+fn persist_conversation_event(
+    app: &AppHandle,
+    conversation_id: &str,
+    event: &str,
+    role: &str,
+    content: String,
+) {
     if let Ok(message) = data::save_message(
         app.clone(),
         conversation_id.into(),
-        "system".into(),
-        format!("claude-desk:mcp-session:{reason}"),
+        role.into(),
+        content,
         None,
     ) {
         emit(
             app,
             conversation_id,
             "",
-            "session_notice",
+            event,
             serde_json::to_value(message).unwrap_or_default(),
         );
     }
@@ -1272,10 +1451,14 @@ mod tests {
     fn preserves_questions_while_auto_approving_full_access_tools() {
         let question = PendingPermission {
             tool_name: "AskUserQuestion".into(),
+            suppress_persistence: false,
+            manual_approval: false,
             input: json!({}),
         };
         let command = PendingPermission {
             tool_name: "Bash".into(),
+            suppress_persistence: false,
+            manual_approval: false,
             input: json!({}),
         };
         assert_eq!(
@@ -1290,6 +1473,23 @@ mod tests {
             control_request_disposition(&command, false),
             ControlRequestDisposition::Prompt
         );
+    }
+
+    #[test]
+    fn respects_new_claude_manual_only_and_no_persistence_flags() {
+        let (id, pending, event) = permission_request(&json!({
+            "type":"control_request", "request_id":"manual",
+            "request": {"subtype":"can_use_tool", "tool_name":"mcp__test__read",
+                "classifier_approvable":false, "suppress_always_allow_rule":true}
+        }))
+        .unwrap();
+        assert_eq!(event["suppressPersistence"], true);
+        assert_eq!(
+            control_request_disposition(&pending, true),
+            ControlRequestDisposition::Prompt
+        );
+        assert!(permission_response(&id, &pending, PermissionDecision::AllowProjectTool).is_err());
+        assert!(permission_response(&id, &pending, PermissionDecision::AllowOnce).is_ok());
     }
 
     #[test]
@@ -1352,6 +1552,8 @@ mod tests {
     fn rejects_incomplete_structured_question_answers() {
         let request = PendingPermission {
             tool_name: "AskUserQuestion".into(),
+            suppress_persistence: false,
+            manual_approval: false,
             input: json!({ "questions": [{ "question": "Choose one" }] }),
         };
         assert!(question_response("question-1", &request, HashMap::new(), false).is_err());
@@ -1419,6 +1621,8 @@ mod tests {
         let permission = PendingPermission {
             input: json!({ "command": "pnpm test" }),
             tool_name: "Bash".into(),
+            suppress_persistence: false,
+            manual_approval: false,
         };
         assert!(permission_response(
             "permission-1",

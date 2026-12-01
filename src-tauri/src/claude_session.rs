@@ -2,6 +2,7 @@
 //! Keeping stdin open at a result boundary also keeps stdio MCP children alive.
 use crate::{mcp_control::McpControl, platform};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -9,7 +10,7 @@ use std::sync::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{ChildStdin, Command},
-    sync::{mpsc, watch, Mutex},
+    sync::{broadcast, mpsc, watch, Mutex},
     time::{sleep_until, timeout, Duration, Instant},
 };
 use uuid::Uuid;
@@ -24,6 +25,12 @@ pub enum Event {
         code: Option<i32>,
         error: Option<String>,
     },
+}
+#[derive(Clone)]
+pub enum IdleEvent {
+    Task(Value),
+    Response(String),
+    InteractionNeedsTurn,
 }
 enum Request {
     Turn {
@@ -40,6 +47,7 @@ pub struct Session {
     alive: Arc<AtomicBool>,
     closed: watch::Receiver<bool>,
     requests: mpsc::Sender<Request>,
+    idle_events: broadcast::Sender<IdleEvent>,
 }
 
 pub async fn write(input: &Input, message: &Value) -> Result<(), String> {
@@ -60,7 +68,9 @@ pub async fn write(input: &Input, message: &Value) -> Result<(), String> {
 
 impl Session {
     pub async fn spawn(mut command: Command) -> Result<Arc<Self>, String> {
-        command.kill_on_drop(true);
+        command
+            .kill_on_drop(true)
+            .env("CLAUDE_CODE_SDK_READS_SESSION_STATE", "1");
         let mut child = command
             .spawn()
             .map_err(|e| format!("Claude couldn't start: {e}"))?;
@@ -70,18 +80,20 @@ impl Session {
         let stderr = child.stderr.take().ok_or("Claude stderr unavailable")?;
         let (requests, mut receiver) = mpsc::channel(8);
         let (closed_tx, closed) = watch::channel(false);
+        let (idle_events, _) = broadcast::channel(32);
         let session = Arc::new(Self {
             pid,
             input,
             closed,
             requests,
+            idle_events: idle_events.clone(),
             control: Arc::default(),
             alive: Arc::new(AtomicBool::new(true)),
         });
         write(
             &session.input,
             &json!({"type":"control_request", "request_id":Uuid::new_v4().to_string(),
-            "request":{"subtype":"initialize","hooks":{},"sdkMcpServers":[]}}),
+            "request":{"subtype":"initialize","hooks":{},"sdkMcpServers":[],"supportedDialogKinds":[]}}),
         )
         .await?;
         let input = session.input.clone();
@@ -94,6 +106,9 @@ impl Session {
             let mut stderr_done = false;
             let mut active: Option<mpsc::Sender<Event>> = None;
             let mut init: Option<String> = None;
+            let mut session_state = None;
+            let mut result_seen = false;
+            let mut agents = HashSet::new();
             let mut deadline = None;
             let mut closing = false;
             let mut failure = None;
@@ -109,6 +124,7 @@ impl Session {
                     request = receiver.recv(), if !closing => match request {
                         Some(Request::Turn { prompt, events }) if active.is_none() => {
                             active = Some(events);
+                            result_seen = false;
                             if let (Some(events), Some(init)) = (&active, &init) {
                                 let _ = events.send(Event::Stdout(init.clone())).await;
                             }
@@ -141,9 +157,67 @@ impl Session {
                             let payload = serde_json::from_str::<Value>(&line).unwrap_or(Value::Null);
                             control.receive(&payload);
                             if payload["type"] == "system" && payload["subtype"] == "init" { init = Some(line.clone()); }
-                            let result = payload["type"] == "result";
-                            if let Some(events) = &active { let _ = events.send(Event::Stdout(line)).await; }
-                            if result {
+                            if payload["type"] == "system" && payload["subtype"] == "session_state_changed" {
+                                session_state = match payload["state"].as_str() {
+                                    Some("idle") => Some(false),
+                                    Some("running" | "requires_action") => Some(true),
+                                    _ => session_state,
+                                };
+                            }
+                            if payload["type"] == "system" {
+                                if let Some(id) = payload["task_id"].as_str() {
+                                    match payload["subtype"].as_str() {
+                                        Some("task_started") if matches!(payload["task_type"].as_str(),
+                                            Some("local_agent" | "local_workflow")) && payload["ambient"] != true && payload["skip_transcript"] != true => {
+                                            agents.insert(id.to_string());
+                                        }
+                                        Some("task_notification") => {
+                                            agents.remove(id);
+                                            if active.is_none() && !closing && payload["ambient"] != true && payload["skip_transcript"] != true {
+                                                let _ = idle_events.send(IdleEvent::Task(payload.clone()));
+                                            }
+                                        }
+                                        Some("task_updated") if matches!(payload["patch"]["status"].as_str(),
+                                            Some("completed" | "failed" | "stopped")) => {
+                                            agents.remove(id);
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            if let Some(events) = &active {
+                                result_seen |= payload["type"] == "result";
+                                let _ = events.send(Event::Stdout(line)).await;
+                            }
+                            if active.is_none() && !closing && payload["type"] == "result" && payload["is_error"] != true {
+                                if let Some(text) = payload["result"].as_str().filter(|text| !text.trim().is_empty()) {
+                                    let _ = idle_events.send(IdleEvent::Response(text.to_owned()));
+                                }
+                            }
+                            if active.is_none() && !closing && payload["type"] == "control_request" {
+                                if let Some(id) = payload["request_id"].as_str() {
+                                    // A spontaneous follow-up has no user turn to own a
+                                    // consent dialog. Do not let it strand the connection.
+                                    let response = match payload["request"]["subtype"].as_str() {
+                                        Some("can_use_tool") => Some(json!({
+                                            "behavior":"deny", "message":"Start a new conversation turn to request approval."
+                                        })),
+                                        Some("elicitation") => Some(json!({"action":"decline"})),
+                                        _ => None,
+                                    };
+                                    if let Some(response) = response {
+                                        let answer = json!({"type":"control_response","response":{
+                                            "subtype":"success","request_id":id,"response":response
+                                        }});
+                                        let _ = write(&input, &answer).await;
+                                        let _ = idle_events.send(IdleEvent::InteractionNeedsTurn);
+                                    }
+                                }
+                            }
+                            // Older CLIs only have result; newer CLIs may keep the
+                            // session running to finish background work after it.
+                            if result_seen && session_state != Some(true) && agents.is_empty() {
+                                result_seen = false;
                                 if !closing { deadline = None; }
                                 if let Some(events) = active.take() { let _ = events.send(Event::Complete).await; }
                             }
@@ -178,6 +252,10 @@ impl Session {
             }
         });
         Ok(session)
+    }
+
+    pub fn idle_events(&self) -> broadcast::Receiver<IdleEvent> {
+        self.idle_events.subscribe()
     }
 
     pub async fn closed(&self) {
@@ -270,6 +348,38 @@ mod tests {
         .await
         .expect("turn must finish within timeout")
     }
+    #[tokio::test]
+    async fn waits_for_idle_after_intermediate_results() {
+        let session = fixture(&[]).await;
+        let (result, completed) = collect(session.begin("background-result".into()).unwrap()).await;
+        assert!(completed);
+        assert_eq!(result, "Background finished");
+        assert!(session.is_alive());
+        session.close().await;
+    }
+
+    #[tokio::test]
+    async fn reports_a_late_shell_completion_without_blocking_the_turn() {
+        let session = fixture(&[]).await;
+        let mut notices = session.idle_events();
+        let (result, completed) =
+            collect(session.begin("late-background-shell".into()).unwrap()).await;
+        assert!(completed);
+        assert_eq!(result, "Shell started");
+        let notice = timeout(Duration::from_secs(2), notices.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(notice, IdleEvent::Task(task) if task["summary"] == "Shell done"));
+        let reply = timeout(Duration::from_secs(2), notices.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(reply, IdleEvent::Response(text) if text == "The shell completed"));
+        assert!(session.is_alive());
+        session.close().await;
+    }
+
     #[tokio::test]
     async fn reuses_one_process_across_turns_interrupts_and_repeated_submissions() {
         let session = fixture(&[]).await;

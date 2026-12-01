@@ -10,6 +10,7 @@ vi.mock('@tauri-apps/api/path', () => ({ downloadDir: vi.fn(), join: vi.fn() }))
 vi.mock('../../services/desktop', () => ({ desktop: {
   resolveLocalFiles: vi.fn().mockResolvedValue([]),
   exportRunDiagnostic: vi.fn().mockResolvedValue(),
+  readRunDiagnosticError: vi.fn().mockResolvedValue(''),
   openProjectHtml: vi.fn().mockResolvedValue(),
   revealProjectFile: vi.fn().mockResolvedValue(),
   readProjectFile: vi.fn().mockResolvedValue(),
@@ -297,4 +298,21 @@ describe('MessageList stream following', () => {
       'Automatic context compaction failed · Pending message paused',
     ])
   })
+})
+
+it('shows historical diagnostic errors as safe text with actionable advice', async () => {
+  desktop.readRunDiagnosticError.mockResolvedValue('No conversation found with session ID: test <script>bad</script> Bearer hidden-token')
+  const root = document.createElement('div')
+  document.body.appendChild(root)
+  app = createApp({ render: () => h(MessageList, {
+    conversationId: 'conversation-1',
+    messages: [{ id: 'error-1', conversationId: 'conversation-1', role: 'system', content: 'claude-desk:diagnostic:run-error:run-123' }],
+    attachmentsByMessage: {}, run: null,
+  }) }).use(createPinia())
+  app.mount(root)
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  expect(root.textContent).toContain('Start a new conversation')
+  expect(root.textContent).toContain('No conversation found')
+  expect(root.textContent).not.toContain('hidden-token')
+  expect(root.querySelector('.diagnostic-event script')).toBeNull()
 })

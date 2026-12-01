@@ -1,6 +1,6 @@
 <script setup>
 import { computed } from 'vue'
-import { Check, LoaderCircle } from 'lucide-vue-next'
+import { Check, LoaderCircle, X } from 'lucide-vue-next'
 import { useI18n } from '../../services/i18n'
 
 const props = defineProps({
@@ -33,9 +33,10 @@ const taskLabel = (task) => task.status === 'in_progress' && running.value
       >
         <span class="task-checkbox" :aria-label="t(`tasks.${task.status === 'in_progress' && !running ? 'incomplete' : task.status}`)">
           <Check v-if="task.status === 'completed'" :size="13" />
+          <X v-else-if="['failed', 'stopped'].includes(task.status)" :size="13" />
           <LoaderCircle v-else-if="task.status === 'in_progress' && running" :size="12" />
         </span>
-        <span>{{ taskLabel(task) }}</span>
+        <span>{{ taskLabel(task) }}<small v-if="['failed', 'stopped'].includes(task.status)"> · {{ t(`tasks.${task.status}`) }}</small></span>
       </div>
     </div>
   </section>

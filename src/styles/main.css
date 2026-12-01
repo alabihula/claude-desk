@@ -520,3 +520,10 @@ button.workspace-tab { padding: 0 10px; gap: 6px; }.workspace-tab:hover { backgr
 @media (max-width: 900px) { .diff-split-row { min-width: 0; grid-template-columns: 1fr; }.diff-cell.old { border-right: 0; }.diff-cell.next { border-top: 1px solid rgb(255 255 255 / 7%); }.diff-split-row.change .diff-cell.empty { display: none; } }
 @media (max-width: 900px) { .file-workspace { grid-template-columns: minmax(0, 1fr) 240px; } }
 @media (max-width: 720px) { .connection-section, .two-column, .three-column { grid-template-columns: 1fr; }.connection-section > * { grid-column: 1 !important; }.context-popover { left: -70px; }.changes-button span { display: none; } }
+
+.toast { display: flex; align-items: flex-start; gap: 12px; max-width: min(430px, calc(100vw - 36px)); cursor: auto; }
+.toast > span { min-width: 0; overflow-wrap: anywhere; }
+.toast > button { flex: 0 0 28px; width: 28px; height: 28px; display: grid; place-items: center; border-radius: 5px; color: var(--danger); background: var(--surface-hover); }
+.toast > button:hover { background: var(--surface-active); }
+.toast > button:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+.diagnostic-event pre { margin: 6px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 11px; max-height: 160px; overflow: auto; user-select: text; }

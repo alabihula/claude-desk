@@ -20,3 +20,12 @@ export function parseDiagnosticMessage(content = '') {
   const match = String(content).match(DIAGNOSTIC_PATTERN)
   return match ? { kind: match[1], runId: match[2] } : null
 }
+
+export function diagnosticAdvice(detail = '') {
+  if (/No conversation found with session ID/i.test(detail)) return 'diagnostic.sessionMissing'
+  if (/\b401\b|invalid.*(?:api.?key|token)|authentication_error/i.test(detail)) return 'diagnostic.auth'
+  if (/\b403\b|permission_denied/i.test(detail)) return 'diagnostic.forbidden'
+  if (/\b429\b|rate_limit/i.test(detail)) return 'diagnostic.rateLimit'
+  if (/ENOTFOUND|ECONNREFUSED|ETIMEDOUT|fetch failed|connection error/i.test(detail)) return 'diagnostic.network'
+  return ''
+}

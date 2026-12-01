@@ -1,4 +1,5 @@
 mod claude;
+mod claude_elicitation;
 mod claude_session;
 mod claude_session_key;
 mod config;
@@ -59,6 +60,7 @@ pub fn run() {
             data::load_settings,
             data::save_settings,
             diagnostics::export_run_diagnostic,
+            diagnostics::read_run_diagnostic_error,
             config::load_claude_settings,
             config::save_claude_settings,
             files::copy_attachment,
@@ -85,6 +87,7 @@ pub fn run() {
             claude::send_claude,
             claude::respond_claude_permission,
             claude::respond_claude_question,
+            claude::respond_claude_elicitation,
             claude::interrupt_claude,
             claude::stop_claude,
         ])

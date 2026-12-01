@@ -134,3 +134,7 @@ describe('mergeActivity', () => {
     expect(activities).toEqual([{ id: 'tool-1', label: 'Reading file', status: 'success' }])
   })
 })
+
+it('preserves structured result error arrays', () => {
+  expect(parseClaudeEvent({ type: 'result', is_error: true, errors: ['Session not found', 'Try a new conversation'] })[0].errorMessage).toBe('Session not found\nTry a new conversation')
+})

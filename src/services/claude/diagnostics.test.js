@@ -32,3 +32,13 @@ describe('Claude diagnostics messages', () => {
     expect(parseDiagnosticMessage('claude-desk:diagnostic:run-error:../private')).toBeNull()
   })
 })
+
+it('distinguishes missing sessions from authentication, permissions and connection failures', async () => {
+  const { diagnosticAdvice } = await import('./diagnostics')
+  expect(diagnosticAdvice('No conversation found with session ID: test')).toBe('diagnostic.sessionMissing')
+  expect(diagnosticAdvice('API Error: 401 Unauthorized')).toBe('diagnostic.auth')
+  expect(diagnosticAdvice('403 Forbidden')).toBe('diagnostic.forbidden')
+  expect(diagnosticAdvice('429 Rate limit')).toBe('diagnostic.rateLimit')
+  expect(diagnosticAdvice('ECONNREFUSED')).toBe('diagnostic.network')
+  expect(diagnosticAdvice('Unknown provider failure')).toBe('')
+})

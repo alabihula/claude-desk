@@ -220,3 +220,23 @@ export function applyRunTaskEvent(run, event) {
   }
   return true
 }
+
+export function applyBackgroundTaskEvent(run, event) {
+  if (event.type !== 'background-task') return false
+  const id = `background:${event.id}`
+  run.backgroundTasks ||= []
+  const existing = run.backgroundTasks.find((task) => task.id === id)
+  if (existing?.runId && event.runId && event.runId < existing.runId) return true
+  if (!existing && run.backgroundTasks.length >= 50) return true
+  const terminal = event.phase === 'task_notification'
+  if (existing?.terminal && !terminal && existing.runId === event.runId) return true
+  const subject = event.description || existing?.subject || event.summary || event.id
+  const task = {
+    id, runId: event.runId || existing?.runId, subject, terminal,
+    activeForm: event.summary || subject,
+    status: terminal ? event.status || 'failed' : 'in_progress',
+  }
+  if (existing) Object.assign(existing, task)
+  else run.backgroundTasks.push(task)
+  return true
+}

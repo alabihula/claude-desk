@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { applyRunTaskEvent, taskEventFromToolUse } from './tasks'
+import { applyBackgroundTaskEvent, applyRunTaskEvent, taskEventFromToolUse } from './tasks'
 
 function run() {
   return { tasks: [], taskToolUses: {} }
@@ -117,4 +117,17 @@ describe('Claude task tracking', () => {
     })
     expect(current.tasks).toEqual([expect.objectContaining({ id: '8', subject: 'Package app', status: 'pending' })])
   })
+})
+
+it('keeps background task progress across intermediate messages and ignores stale notifications', () => {
+  const run = { tasks: [{ id: 'checklist' }] }
+  const event = { type: 'background-task', id: 'agent', runId: '02', description: 'Review files' }
+  applyBackgroundTaskEvent(run, { ...event, phase: 'task_started' })
+  applyBackgroundTaskEvent(run, { ...event, phase: 'task_progress', summary: 'Checking tests' })
+  expect(run.backgroundTasks[0]).toMatchObject({ status: 'in_progress', activeForm: 'Checking tests' })
+  applyBackgroundTaskEvent(run, { ...event, runId: '01', phase: 'task_notification', status: 'failed' })
+  expect(run.backgroundTasks[0].status).toBe('in_progress')
+  applyBackgroundTaskEvent(run, { ...event, phase: 'task_notification', status: 'completed' })
+  expect(run.backgroundTasks[0].status).toBe('completed')
+  expect(run.tasks).toEqual([{ id: 'checklist' }])
 })

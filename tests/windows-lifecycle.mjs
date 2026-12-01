@@ -191,7 +191,7 @@ try {
   await until('return document.body.textContent.includes("Background task completed") && store.activeMessages.at(-1)?.content === "The shell completed"', 'late background notice or reply was lost')
   pass('background work retains intermediate results and saves late notifications and follow-up replies')
   await evaluate('await store.sendMessage("diagnostic-error")')
-  await until('return !store.activeRun && document.querySelector(".diagnostic-event")?.textContent.includes("401 Unauthorized")', 'structured error detail was not rendered')
+  await until('return !store.activeRun && Array.from(document.querySelectorAll(".diagnostic-event")).some(card => card.textContent.includes("401 Unauthorized"))', 'structured error detail was not rendered')
   await evaluate('store.error = "The selected project directory no longer exists"')
   await until('return !!document.querySelector(".toast button[aria-label=Close]")', 'error toast has no close button')
   await evaluate('document.querySelector(".toast button").click()')

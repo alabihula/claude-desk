@@ -642,6 +642,23 @@ describe('workspace supplemental messages', () => {
     expect(desktop.sendClaude).toHaveBeenCalledWith(expect.objectContaining({ operation: 'compact' }))
   })
 
+  it('compacts against the configured budget after receiving a larger provider window', async () => {
+    const store = setupStore()
+    store.claudeSettings = {
+      model: 'gateway-model',
+      env: { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '18000', CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '85' },
+    }
+    store.contextStats['conversation-1'] = {
+      tokens: 16542, window: 1000000, model: 'gateway-model', source: 'claude-transcript',
+    }
+    expect(store.activeContext.percentage).toBe(92)
+    await store.sendMessage('使用自定义窗口压缩')
+    expect(desktop.sendClaude).toHaveBeenCalledWith(expect.objectContaining({
+      operation: 'compact', model: 'gateway-model',
+    }))
+    expect(store.activeQueuedMessages.map((message) => message.content)).toEqual(['使用自定义窗口压缩'])
+  })
+
   it('sends all pending messages in order after proactive compaction succeeds', async () => {
     const store = setupStore()
     store.claudeSettings = { env: { CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '85' } }
@@ -677,6 +694,65 @@ describe('workspace supplemental messages', () => {
       role: 'system', content: 'Context compacted automatically · Pending message sent afterward',
     })
     expect(store.activeMessages.at(-1)).toMatchObject({ role: 'user', content: '第一条待发送消息' })
+  })
+
+  it('sends one queued message per compaction even if context stays above the threshold', async () => {
+    const store = setupStore()
+    const conversationId = 'conversation-1'
+    const fullContext = { tokens: 195000, window: 200000, source: 'claude-transcript' }
+    store.contextStats[conversationId] = fullContext
+    desktop.sendClaude
+      .mockResolvedValueOnce('compact-first').mockResolvedValueOnce('chat-first')
+      .mockResolvedValueOnce('compact-second').mockResolvedValueOnce('chat-second')
+    const emit = (runId, kind, data) => store.handleClaudeEvent({ conversationId, runId, kind, data })
+    const finish = (runId) => emit(runId, 'turn_complete', { success: true })
+
+    await store.sendMessage('第一条待发送消息')
+    await store.sendMessage('第二条待发送消息')
+    for (const suffix of ['first', 'second']) {
+      const compactId = `compact-${suffix}`
+      const chatId = `chat-${suffix}`
+      await vi.waitFor(() => expect(store.activeRun?.runId).toBe(compactId))
+      emit(compactId, 'stream', { type: 'system', subtype: 'compact_boundary', compact_metadata: { post_tokens: fullContext.tokens } })
+      emit(compactId, 'context', fullContext)
+      finish(compactId)
+      finish(compactId)
+      await vi.waitFor(() => expect(store.activeRun?.runId).toBe(chatId))
+      emit(compactId, 'context', { ...fullContext, tokens: 1 })
+      expect(store.activeContext.tokens).toBe(fullContext.tokens)
+      emit(chatId, 'stream', { type: 'result', is_error: false, result: 'Done' })
+      finish(chatId)
+    }
+
+    await vi.waitFor(() => expect(store.activeRun).toBeNull())
+    expect(desktop.sendClaude.mock.calls.map(([request]) => request.operation)).toEqual(['compact', 'chat', 'compact', 'chat'])
+    expect(store.activeQueuedMessages).toHaveLength(0)
+    expect(store.activeMessages.filter((message) => message.role === 'user').map((message) => message.content))
+      .toEqual(['start', '第一条待发送消息', '第二条待发送消息'])
+  })
+
+  it('pauses follow-ups when Claude Code stops retrying native auto-compaction', async () => {
+    const store = setupStore()
+    const conversationId = 'conversation-1'
+    const emit = (kind, data) => store.handleClaudeEvent({ conversationId, runId: 'run-next', kind, data })
+    await store.sendMessage('处理模拟的大工具输出')
+    await store.sendMessage('继续处理下一步')
+
+    for (let count = 0; count < 3; count++) {
+      emit('stream', { type: 'system', subtype: 'compact_boundary', compact_metadata: { trigger: 'auto', post_tokens: 50000 } })
+      emit('context', { tokens: 195000, window: 200000, source: 'claude-transcript' })
+    }
+    const warning = 'Autocompact is thrashing: the context refilled to the limit within 3 turns of the previous compact, 3 times in a row.'
+    emit('stream', { type: 'result', is_error: true, errors: [warning] })
+    expect(store.activeRun).toMatchObject({ status: 'error', error: warning })
+    emit('turn_complete', { success: true })
+
+    await vi.waitFor(() => expect(store.activeRun).toBeNull())
+    expect(store.activeQueuedMessages.map((message) => message.content)).toEqual(['继续处理下一步'])
+    expect(desktop.sendClaude).toHaveBeenCalledTimes(1)
+    expect(store.activeMessages.at(-1)).toMatchObject({
+      role: 'system', content: 'claude-desk:diagnostic:run-error:run-next',
+    })
   })
 
   it('keeps the pending message paused when proactive compaction is rejected', async () => {

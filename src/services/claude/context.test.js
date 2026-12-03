@@ -70,6 +70,24 @@ describe('Claude context status', () => {
     }, {}, 'sonnet[1m]')).toMatchObject({ window: 1000000, percentage: 19, windowPending: false })
   })
 
+  it('uses the configured window even after the CLI reports a larger window', () => {
+    const current = { tokens: 16542, window: 1000000, source: 'claude-transcript' }
+    const env = { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '18000', CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '85' }
+
+    expect(contextStatus(current, env)).toMatchObject({ window: 18000, measured: true, percentage: 92 })
+    expect(shouldAutoCompact(current, env)).toBe(true)
+    expect(shouldAutoCompact(current, { ...env, DISABLE_AUTO_COMPACT: '1' })).toBe(false)
+    expect(shouldAutoCompact(current, {})).toBe(false)
+  })
+
+  it('keeps measured usage valid when it already exceeds the configured budget', () => {
+    const current = { tokens: 18001, window: 1000000, source: 'claude-transcript' }
+    const env = { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '18000' }
+    expect(contextStatus(current, env)).toMatchObject({ tokens: 18001, measured: true, percentage: 100 })
+    expect(shouldAutoCompact(current, env)).toBe(true)
+    expect(shouldAutoCompact({ ...current, estimated: true }, env)).toBe(false)
+  })
+
   it('treats an explicit context-window setting as authoritative for a new model', () => {
     expect(contextStatus({
       tokens: 186000, window: 200000, model: 'model-a', source: 'claude-transcript',

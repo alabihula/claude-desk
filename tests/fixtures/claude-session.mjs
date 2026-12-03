@@ -84,6 +84,15 @@ input.on('line', async (line) => {
     finish('')
     return
   }
+  if (prompt === 'late-context-usage') {
+    const result = 'Late usage reported'
+    send({ type: 'stream_event', event: { type: 'message_start', message: { usage: { input_tokens: 0 } } } })
+    send({ type: 'assistant', message: { content: [{ type: 'text', text: result }], usage: { input_tokens: 0 } } })
+    send({ type: 'stream_event', event: { type: 'message_delta', usage: { input_tokens: 17000 } } })
+    send({ type: 'stream_event', event: { type: 'message_stop' } })
+    finish(result)
+    return
+  }
   if (prompt === 'mcp-form' || prompt === 'withdraw-mcp-form') {
     const id = formRequestId = `form-${++requestSequence}`
     send({

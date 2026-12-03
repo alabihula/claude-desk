@@ -42,7 +42,8 @@ export function contextForModel(current = {}, model = '') {
 export function contextStatus(current = {}, env = {}, model = current.model) {
   const selected = contextForModel(current, model)
   const configuredWindow = positiveNumber(env.CLAUDE_CODE_AUTO_COMPACT_WINDOW)
-  const window = positiveNumber(selected.window) || configuredWindow
+  const reportedWindow = positiveNumber(selected.window)
+  const window = configuredWindow || reportedWindow
   const reportedTokens = positiveNumber(selected.tokens)
   // Historical versions stored cumulative run usage as an estimated context
   // value. It must remain informational and never trigger a compaction.
@@ -51,7 +52,8 @@ export function contextStatus(current = {}, env = {}, model = current.model) {
     (selected.measured || selected.source === 'claude-transcript')
       && !selected.estimated
       && Number.isFinite(Number(selected.tokens)) && Number(selected.tokens) >= 0
-      && (!window || reportedTokens <= window),
+      // Usage may already exceed a user-selected compaction budget.
+      && (configuredWindow || !reportedWindow || reportedTokens <= reportedWindow),
   )
   const threshold = compactThreshold(env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE)
 
@@ -68,7 +70,7 @@ export function contextStatus(current = {}, env = {}, model = current.model) {
     // An explicit window override is authoritative for every model, so there
     // is nothing left to discover from the provider in that configuration.
     windowPending: Boolean(selected.windowPending && !configuredWindow),
-    percentage: measured && window ? Math.round((reportedTokens / window) * 100) : 0,
+    percentage: measured && window ? Math.min(100, Math.round((reportedTokens / window) * 100)) : 0,
     autoCompact: env.DISABLE_AUTO_COMPACT !== '1' && env.DISABLE_COMPACT !== '1',
     threshold,
     lastCompactedAt: selected.lastCompactedAt || null,

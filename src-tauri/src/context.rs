@@ -56,6 +56,7 @@ pub struct SessionUsage {
     pub compacted: bool,
     boundary_id: Option<String>,
     measured_at: Option<chrono::DateTime<chrono::FixedOffset>>,
+    response_usage: Option<[i64; USAGE_FIELDS.len()]>,
 }
 
 impl SessionUsage {
@@ -67,6 +68,7 @@ impl SessionUsage {
         if record.get("type").and_then(Value::as_str) == Some("system") {
             if record.get("subtype").and_then(Value::as_str) == Some("compact_boundary") {
                 self.compacted = true;
+                self.response_usage = None;
                 self.measured_at = timestamp;
                 self.boundary_id = record
                     .get("uuid")
@@ -81,15 +83,53 @@ impl SessionUsage {
                 && !self.compacted
             {
                 self.compacted = true;
+                self.response_usage = None;
                 self.tokens = None;
             }
-        } else if record.get("type").and_then(Value::as_str) == Some("assistant") {
-            let tokens = usage_tokens(record.pointer("/message/usage"));
-            if tokens > 0 {
+        } else if record["parent_tool_use_id"].is_null() {
+            let tokens = match record["type"].as_str() {
+                Some("assistant")
+                    if record["isApiErrorMessage"] != true && record["error"].is_null() =>
+                {
+                    Some(usage_tokens(record.pointer("/message/usage")))
+                }
+                Some("stream_event") => self.observe_response_usage(&record["event"]),
+                _ => None,
+            };
+            if let Some(tokens) = tokens.filter(|tokens| *tokens > 0) {
                 self.tokens = Some(tokens);
                 self.measured_at = timestamp;
             }
         }
+    }
+
+    fn observe_response_usage(&mut self, event: &Value) -> Option<i64> {
+        let reported = match event["type"].as_str() {
+            Some("message_start") => {
+                self.response_usage = Some([0; USAGE_FIELDS.len()]);
+                event.pointer("/message/usage")
+            }
+            Some("message_delta") => event.get("usage"),
+            Some("message_stop") => {
+                let usage = self.response_usage.take()?;
+                // Output-only statistics cannot measure the context window.
+                return usage[..3]
+                    .iter()
+                    .any(|tokens| *tokens > 0)
+                    .then(|| usage.into_iter().fold(0i64, i64::saturating_add));
+            }
+            _ => return None,
+        };
+        // Some gateways publish all zeros on the assistant frame and send
+        // input/cache usage only in the final delta for this one response.
+        if let (Some(usage), Some(reported)) = (&mut self.response_usage, reported) {
+            for (total, field) in usage.iter_mut().zip(USAGE_FIELDS) {
+                if let Some(tokens) = reported[field].as_i64().filter(|tokens| *tokens >= 0) {
+                    *total = tokens;
+                }
+            }
+        }
+        None
     }
 
     pub fn newer_than(&self, timestamp: &str) -> bool {
@@ -317,6 +357,34 @@ mod tests {
         usage.observe(&json!({"type":"assistant","message":{"usage":{"input_tokens":1200}}}));
         assert_eq!(usage.tokens, Some(1200));
         assert_eq!(usage.source(), "claude-transcript");
+    }
+
+    #[test]
+    fn measures_the_latest_complete_response_from_late_gateway_usage() {
+        let mut usage = super::SessionUsage::default();
+        let start = json!({"type":"stream_event","event":{"type":"message_start","message":{"usage":{"input_tokens":0}}}});
+        let stop = json!({"type":"stream_event","event":{"type":"message_stop"}});
+        usage.observe(&start);
+        usage.observe(
+            &json!({"type":"assistant","message":{"usage":{"input_tokens":0,"output_tokens":0}}}),
+        );
+        usage.observe(&json!({"type":"stream_event","event":{"type":"message_delta","usage":{"input_tokens":1713,"cache_read_input_tokens":14208,"output_tokens":3}}}));
+        assert_eq!(usage.tokens, None);
+        usage.observe(&stop);
+        assert_eq!(usage.tokens, Some(15924));
+        usage.observe(&json!({"type":"result","usage":{"input_tokens":160000}}));
+        assert_eq!(usage.tokens, Some(15924));
+
+        usage.observe(&json!({"type":"system","subtype":"compact_boundary","compact_metadata":{"pre_tokens":15924}}));
+        usage.observe(&start);
+        usage.observe(&json!({"type":"stream_event","parent_tool_use_id":"child","event":{"type":"message_delta","usage":{"input_tokens":99000}}}));
+        usage.observe(&json!({"type":"stream_event","event":{"type":"message_delta","usage":{"output_tokens":5}}}));
+        usage.observe(&stop);
+        assert_eq!(usage.source(), "compacted-pending");
+        usage.observe(&json!({"type":"stream_event","event":{"type":"message_start","message":{"usage":{"input_tokens":4000}}}}));
+        usage.observe(&json!({"type":"stream_event","event":{"type":"message_delta","usage":{"output_tokens":6}}}));
+        usage.observe(&stop);
+        assert_eq!(usage.tokens, Some(4006));
     }
 
     #[test]
